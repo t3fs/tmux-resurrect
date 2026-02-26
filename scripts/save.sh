@@ -112,6 +112,73 @@ pane_full_command() {
 	$strategy_file "$pane_pid"
 }
 
+_save_dir_stack_strategy_file() {
+	local save_dir_stack_strategy="$(get_tmux_option "$save_dir_stack_strategy_option" "$default_save_dir_stack_strategy")"
+	local strategy_file="$CURRENT_DIR/../save_dir_stack_strategies/${save_dir_stack_strategy}.sh"
+	local default_strategy_file="$CURRENT_DIR/../save_dir_stack_strategies/${default_save_dir_stack_strategy}.sh"
+	if [ -e "$strategy_file" ]; then # strategy file exists?
+		echo "$strategy_file"
+	else
+		echo "$default_strategy_file"
+	fi
+}
+
+pane_dir_stack() {
+	local pane_pid="$1"
+	local pane_id="$2"
+	local strategy_file="$(_save_dir_stack_strategy_file)"
+	bash "$strategy_file" "$pane_pid" "$pane_id" "$(resurrect_dir)"
+}
+
+is_runtime_dir_stack_strategy() {
+	local save_dir_stack_strategy="$(get_tmux_option "$save_dir_stack_strategy_option" "$default_save_dir_stack_strategy")"
+	[ "$save_dir_stack_strategy" = "runtime" ]
+}
+
+safe_runtime_pane_key() {
+	printf '%s' "$1" | tr ':.' '__'
+}
+
+capture_runtime_dir_stack_for_pane() {
+	local pane_target="$1"
+	local pane_command="$2"
+	local pane_key="$3"
+	local runtime_dir="$(resurrect_dir)/dir_stack_runtime"
+	local runtime_file=""
+	local quoted_runtime_file=""
+	local capture_command=""
+
+	case "$pane_command" in
+		bash|zsh)
+			;;
+		*)
+			return
+			;;
+	esac
+
+	mkdir -p "$runtime_dir"
+	runtime_file="${runtime_dir}/pane-$(safe_runtime_pane_key "$pane_key")"
+	printf -v quoted_runtime_file "%q" "$runtime_file"
+	# Try shell-defined helper first, fallback to plain dirs dump.
+	capture_command=" __resurrect_capture_dir_stack >/dev/null 2>&1 || dirs -p > ${quoted_runtime_file} 2>/dev/null"
+	tmux send-keys -t "$pane_target" "$capture_command" C-m
+}
+
+capture_runtime_dir_stacks() {
+	is_runtime_dir_stack_strategy || return
+	dump_panes_raw |
+		while IFS=$d read line_type session_name window_number window_active window_flags pane_index pane_title dir pane_active pane_command pane_pid history_size; do
+			capture_runtime_dir_stack_for_pane "${session_name}:${window_number}.${pane_index}" "$pane_command" "${session_name}:${window_number}.${pane_index}"
+		done
+	# give shell commands a small window to flush files before we read them
+	sleep 0.2
+}
+
+encode_pane_dir_stack() {
+	local pane_dir_stack="$1"
+	printf '%s' "$pane_dir_stack" | base64 | tr -d '\n'
+}
+
 number_nonempty_lines_on_screen() {
 	local pane_id="$1"
 	tmux capture-pane -pJ -t "$pane_id" |
@@ -188,6 +255,9 @@ fetch_and_dump_grouped_sessions(){
 # translates pane pid to process command running inside a pane
 dump_panes() {
 	local full_command
+	local dir_stack_dump
+	local encoded_dir_stack
+	local pane_id
 	dump_panes_raw |
 		while IFS=$d read line_type session_name window_number window_active window_flags pane_index pane_title dir pane_active pane_command pane_pid history_size; do
 			# not saving panes from grouped sessions
@@ -195,8 +265,11 @@ dump_panes() {
 				continue
 			fi
 			full_command="$(pane_full_command $pane_pid)"
+			pane_id="${session_name}:${window_number}.${pane_index}"
+			dir_stack_dump="$(pane_dir_stack $pane_pid "$pane_id")"
+			encoded_dir_stack="$(encode_pane_dir_stack "$dir_stack_dump")"
 			dir=$(echo $dir | sed 's/ /\\ /') # escape all spaces in directory path
-			echo "${line_type}${d}${session_name}${d}${window_number}${d}${window_active}${d}${window_flags}${d}${pane_index}${d}${pane_title}${d}${dir}${d}${pane_active}${d}${pane_command}${d}:${full_command}"
+			echo "${line_type}${d}${session_name}${d}${window_number}${d}${window_active}${d}${window_flags}${d}${pane_index}${d}${pane_title}${d}${dir}${d}${pane_active}${d}${pane_command}${d}:${full_command}${d}:${encoded_dir_stack}"
 		done
 }
 
@@ -239,6 +312,13 @@ save_all() {
 	local resurrect_file_path="$(resurrect_file_path)"
 	local last_resurrect_file="$(last_resurrect_file)"
 	mkdir -p "$(resurrect_dir)"
+	if capture_pane_contents_option_on; then
+		mkdir -p "$(pane_contents_dir "save")"
+		dump_pane_contents
+		pane_contents_create_archive
+		rm "$(pane_contents_dir "save")"/*
+	fi
+	capture_runtime_dir_stacks
 	fetch_and_dump_grouped_sessions > "$resurrect_file_path"
 	dump_panes   >> "$resurrect_file_path"
 	dump_windows >> "$resurrect_file_path"
@@ -248,12 +328,6 @@ save_all() {
 		ln -fs "$(basename "$resurrect_file_path")" "$last_resurrect_file"
 	else
 		rm "$resurrect_file_path"
-	fi
-	if capture_pane_contents_option_on; then
-		mkdir -p "$(pane_contents_dir "save")"
-		dump_pane_contents
-		pane_contents_create_archive
-		rm "$(pane_contents_dir "save")"/*
 	fi
 	remove_old_backups
 	execute_hook "post-save-all"

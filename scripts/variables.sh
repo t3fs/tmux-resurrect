@@ -30,6 +30,9 @@ inline_strategy_arguments_token="*"
 save_command_strategy_option="@resurrect-save-command-strategy"
 default_save_command_strategy="ps"
 
+save_dir_stack_strategy_option="@resurrect-save-dir-stack-strategy"
+default_save_dir_stack_strategy="none"
+
 # Pane contents capture options.
 # @resurrect-pane-contents-area option can be:
 #   'visible' - capture only the visible pane area

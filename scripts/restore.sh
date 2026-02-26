@@ -19,6 +19,7 @@ EXISTING_PANES_VAR=""
 RESTORING_FROM_SCRATCH="false"
 
 RESTORE_PANE_CONTENTS="false"
+PENDING_DIR_STACK_RESTORES=""
 
 is_line_type() {
 	local line_type="$1"
@@ -70,6 +71,16 @@ is_restoring_from_scratch() {
 
 restore_pane_contents_true() {
 	RESTORE_PANE_CONTENTS="true"
+}
+
+register_pending_dir_stack_restore() {
+	local session_name="$1"
+	local window_number="$2"
+	local pane_index="$3"
+	local pane_command="$4"
+	local current_dir="$5"
+	local pane_dir_stack="$6"
+	PENDING_DIR_STACK_RESTORES+="${session_name}${d}${window_number}${d}${pane_index}${d}${pane_command}${d}${current_dir}${d}${pane_dir_stack}"$'\n'
 }
 
 is_restoring_pane_contents() {
@@ -173,9 +184,97 @@ new_pane() {
 	tmux resize-pane -t "${session_name}:${window_number}" -U "999"
 }
 
+can_restore_dir_stack_for_command() {
+	local pane_command="$1"
+	case "$pane_command" in
+		bash|zsh)
+			return 0
+			;;
+		*)
+			return 1
+			;;
+	esac
+}
+
+decode_base64() {
+	local encoded="$1"
+	printf '%s' "$encoded" | base64 --decode 2>/dev/null && return 0
+	printf '%s' "$encoded" | base64 -d 2>/dev/null && return 0
+	printf '%s' "$encoded" | base64 -D 2>/dev/null && return 0
+	return 1
+}
+
+restore_bash_dir_stack() {
+	local pane_target="$1"
+	local current_dir="$2"
+	local decoded_dir_stack="$3"
+	local stack_dir=""
+	local quoted_stack_dir=""
+	local -a stack_entries=()
+	local i=0
+	local entry_count=0
+
+	while IFS= read -r stack_dir; do
+		[ -n "$stack_dir" ] || continue
+		stack_entries+=("$stack_dir")
+	done < <(printf '%s\n' "$decoded_dir_stack")
+
+	[ "${#stack_entries[@]}" -gt 0 ] || return
+
+	if [ "${stack_entries[0]}" != "$current_dir" ]; then
+		stack_entries=("$current_dir" "${stack_entries[@]}")
+	else
+		stack_entries[0]="$current_dir"
+	fi
+
+	tmux send-keys -t "$pane_target" "while popd -n >/dev/null 2>&1; do :; done" C-m
+
+	entry_count="${#stack_entries[@]}"
+	for (( i=entry_count-1; i>=1; i-- )); do
+		stack_dir="${stack_entries[$i]}"
+		printf -v quoted_stack_dir "%q" "$stack_dir"
+		tmux send-keys -t "$pane_target" "pushd -n ${quoted_stack_dir} >/dev/null 2>&1" C-m
+	done
+}
+
+restore_pane_dir_stack() {
+	local session_name="$1"
+	local window_number="$2"
+	local pane_index="$3"
+	local pane_command="$4"
+	local current_dir="$5"
+	local pane_dir_stack="$6"
+	local pane_target="${session_name}:${window_number}.${pane_index}"
+	local encoded_dir_stack=""
+	local decoded_dir_stack=""
+	local stack_dir=""
+	local quoted_stack_dir=""
+
+	can_restore_dir_stack_for_command "$pane_command" || return
+	[ -n "$pane_dir_stack" ] || return
+
+	encoded_dir_stack="$(remove_first_char "$pane_dir_stack")"
+	[ -n "$encoded_dir_stack" ] || return
+
+	decoded_dir_stack="$(decode_base64 "$encoded_dir_stack")" || return
+	[ -n "$decoded_dir_stack" ] || return
+
+	if [ "$pane_command" = "bash" ]; then
+		restore_bash_dir_stack "$pane_target" "$current_dir" "$decoded_dir_stack"
+		return
+	fi
+
+	while IFS= read -r stack_dir; do
+		[ -n "$stack_dir" ] || continue
+		[ "$stack_dir" = "$current_dir" ] && continue
+		printf -v quoted_stack_dir "%q" "$stack_dir"
+		tmux send-keys -t "$pane_target" "pushd -n ${quoted_stack_dir} >/dev/null 2>&1" C-m
+	done < <(printf '%s\n' "$decoded_dir_stack" | awk '{ lines[NR]=$0 } END { for (i=NR; i>=1; i--) print lines[i] }')
+}
+
 restore_pane() {
 	local pane="$1"
-	while IFS=$d read line_type session_name window_number window_active window_flags pane_index pane_title dir pane_active pane_command pane_full_command; do
+	while IFS=$d read line_type session_name window_number window_active window_flags pane_index pane_title dir pane_active pane_command pane_full_command pane_dir_stack; do
 		dir="$(remove_first_char "$dir")"
 		pane_full_command="$(remove_first_char "$pane_full_command")"
 		if [ "$session_name" == "0" ]; then
@@ -202,7 +301,15 @@ restore_pane() {
 		fi
 		# set pane title
 		tmux select-pane -t "$session_name:$window_number.$pane_index" -T "$pane_title"
+		register_pending_dir_stack_restore "$session_name" "$window_number" "$pane_index" "$pane_command" "$dir" "$pane_dir_stack"
 	done < <(echo "$pane")
+}
+
+restore_all_pane_dir_stacks() {
+	while IFS=$d read -r session_name window_number pane_index pane_command current_dir pane_dir_stack; do
+		[ -n "$session_name" ] || continue
+		restore_pane_dir_stack "$session_name" "$window_number" "$pane_index" "$pane_command" "$current_dir" "$pane_dir_stack"
+	done < <(printf '%s' "$PENDING_DIR_STACK_RESTORES")
 }
 
 restore_state() {
@@ -372,6 +479,7 @@ main() {
 		restore_window_properties >/dev/null 2>&1
 		execute_hook "pre-restore-pane-processes"
 		restore_all_pane_processes
+		restore_all_pane_dir_stacks
 		# below functions restore exact cursor positions
 		restore_active_pane_for_each_window
 		restore_zoomed_windows

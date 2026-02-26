@@ -97,6 +97,7 @@ You should now be able to use the plugin.
   additional programs.
 - [Change a directory](docs/save_dir.md) where `tmux-resurrect` saves tmux
   environment.
+- [Save per-pane directory stacks](docs/save_dir_stack.md) in the resurrect file (`runtime` for true shell `dirs` stack).
 
 **Optional features**
 
